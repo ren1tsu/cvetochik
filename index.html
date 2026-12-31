@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>для тебя:</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
+  <style>
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background-color: #06040a;
+      color: #f5f3f7;
+      font-family: 'JetBrains Mono', Consolas, monospace;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .title-overlay {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      display: flex;
+      justify-content: center;
+      padding: 36px 16px 0;
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    .title-text {
+      margin: 0;
+      color: rgba(255, 255, 255, 0.94);
+      font-family: 'JetBrains Mono', Consolas, monospace;
+      font-size: clamp(1.35rem, 4.5vw, 1.85rem);
+      font-weight: 400;
+      letter-spacing: 0.06em;
+    }
+
+    @keyframes blink {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0; }
+    }
+
+    .cursor-blink {
+      display: inline-block;
+      margin-left: 2px;
+      color: rgba(255, 255, 255, 0.85);
+      animation: blink 1.05s steps(1, end) infinite;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Full-viewport 2D Canvas -->
+  <canvas id="scene"></canvas>
+
+  <!-- Minimal centered title with blinking cursor -->
+  <header class="title-overlay">
+    <h1 class="title-text">для тебя:<span class="cursor-blink">|</span></h1>
+  </header>
+
+  <script>
+    (() => {
+      "use strict";
+
+      // ============================================================
+      // 1. CONSTANTS & GEOMETRY
+      // ============================================================
+      const BG_COLOR = "#06040a";
+      const PHRASE = "для тебя ";
+      const LOOP_DURATION = 15.0;
+      const BLOOM_END = 4.8;
+      const DISSOLVE_START = 11.2;
+      const U_STEPS = 22;
+      const V_STEPS = 17;
+
+      const LAYERS = [
+        { count: 3, length: 0.40, baseTilt: 0.08, endTilt: 0.24, curl: 0.25, droop: 0.02, yOffset: -0.02 },
+        { count: 4, length: 0.54, baseTilt: 0.14, endTilt: 0.42, curl: 0.34, droop: 0.06, yOffset: 0.01 },
+        { count: 5, length: 0.68, baseTilt: 0.22, endTilt: 0.64, curl: 0.42, droop: 0.14, yOffset: 0.04 },
+        { count: 6, length: 0.80, baseTilt: 0.30, endTilt: 0.86, curl: 0.50, droop: 0.24, yOffset: 0.07 },
+        { count: 7, length: 0.92, baseTilt: 0.38, endTilt: 1.05, curl: 0.58, droop: 0.34, yOffset: 0.10 }
+      ];
+
+      // Upper-left-front normalized light direction
+      const LIGHT = (() => {
+        const lx = -0.45, ly = -0.72, lz = 0.52;
+        const len = Math.hypot(lx, ly, lz) || 1;
+        return { x: lx / len, y: ly / len, z: lz / len };
+      })();
+
+      // ============================================================
+      // 2. MATH HELPERS
+      // ============================================================
+      function clamp(x, minVal, maxVal) {
+        if (x < minVal) return minVal;
+        if (x > maxVal) return maxVal;
+        return x;
+      }
+
+      function mix(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      function easeOutCubic(t) {
+        const c = clamp(t, 0, 1);
+        return 1 - Math.pow(1 - c, 3);
+      }
+
+      // Compute 3D position on a cupped, drooping rose petal
+      function petalPos(layerIdx, petalIdx, u, v, globalBloom) {
+        const cfg = LAYERS[layerIdx];
+        const tLayer = layerIdx / (LAYERS.length - 1);
+
+        // Sequential inner-to-outer unfolding
+        const delay = tLayer * 0.28;
+        const localRaw = clamp((globalBloom - delay) / (1 - delay), 0, 1);
+        const localEase = easeOutCubic(localRaw);
+
+        const phi = (2 * Math.PI * petalIdx) / cfg.count + layerIdx * 0.23;
+
+        const tilt = mix(cfg.baseTilt, cfg.endTilt, localEase);
+        const curlAngle = cfg.curl * localEase * u * u;
+        const a = tilt + curlAngle;
+
+        const s = u * cfg.length;
+        const radial = Math.sin(a) * s;
+        const droopY = cfg.droop * localEase * Math.pow(u, 2.35) * cfg.length;
+        const y = -Math.cos(a) * s + droopY + cfg.yOffset;
+
+        // Rounded petal envelope
+        const sinU = Math.max(0, Math.sin(Math.PI * Math.pow(u, 0.85)));
+        const width = cfg.length * Math.pow(sinU, 0.72) * 0.56;
+        const across = v * width;
+
+        // Deep cupping so overlapping petals wrap cleanly
+        const cupRadial = -0.28 * (v * v) * width * (0.35 + 0.65 * u);
+        const cupY = 0.08 * (v * v) * cfg.length * u;
+        const rLocal = radial + cupRadial;
+
+        const cosP = Math.cos(phi);
+        const sinP = Math.sin(phi);
+
+        return {
+          x: rLocal * cosP - across * sinP,
+          y: y + cupY,
+          z: rLocal * sinP + across * cosP
+        };
+      }
+
+      // Compute 3D position and finite-difference surface normal
+      function petalSample(layerIdx, petalIdx, u, v, globalBloom) {
+        const eps = 0.012;
+        const p = petalPos(layerIdx, petalIdx, u, v, globalBloom);
+        const pu = petalPos(layerIdx, petalIdx, Math.min(1, u + eps), v, globalBloom);
+        const pv = petalPos(layerIdx, petalIdx, u, clamp(v + eps, -1, 1), globalBloom);
+
+        const tux = pu.x - p.x, tuy = pu.y - p.y, tuz = pu.z - p.z;
+        const tvx = pv.x - p.x, tvy = pv.y - p.y, tvz = pv.z - p.z;
+
+        let nx = tuy * tvz - tuz * tvy;
+        let ny = tuz * tvx - tux * tvz;
+        let nz = tux * tvy - tuy * tvx;
+        const len = Math.hypot(nx, ny, nz) || 1;
+        nx /= len; ny /= len; nz /= len;
+
+        // Orient normal outward/upward relative to center
+        if (nx * p.x + ny * (p.y - 0.25) + nz * p.z < 0) {
+          nx = -nx; ny = -ny; nz = -nz;
+        }
+
+        return { p, n: { x: nx, y: ny, z: nz } };
+      }
+
+      // Diffuse + rim lighting
+      function computeShade(normal) {
+        const diffuse = Math.max(0.0, normal.x * LIGHT.x + normal.y * LIGHT.y + normal.z * LIGHT.z);
+        const rim = Math.pow(1 - Math.abs(normal.y), 2) * 0.36;
+        return 0.12 + 0.78 * diffuse + rim;
+      }
+
+      // Palette: deep burgundy/magenta shadows -> vibrant pink midtones -> crisp white-pink edge outline
+      function roseColorRGB(shadeVal, edgeVal) {
+        const v = clamp(shadeVal, 0.04, 1.25);
+        let r, g, b;
+
+        if (v < 0.42) {
+          const t = v / 0.42;
+          r = Math.round(mix(82, 210, t));
+          g = Math.round(mix(10, 28, t));
+          b = Math.round(mix(42, 110, t));
+        } else if (v < 0.84) {
+          const t = (v - 0.42) / 0.42;
+          r = Math.round(mix(210, 255, t));
+          g = Math.round(mix(28, 122, t));
+          b = Math.round(mix(110, 196, t));
+        } else {
+          const t = clamp((v - 0.84) / 0.41, 0, 1);
+          r = 255;
+          g = Math.round(mix(122, 232, t));
+          b = Math.round(mix(196, 246, t));
+        }
+
+        if (edgeVal > 0.01) {
+          const e = clamp(edgeVal, 0, 1);
+          const rimR = 255;
+          const rimG = Math.round(mix(200, 240, e));
+          const rimB = Math.round(mix(232, 248, e));
+          r = Math.round(mix(r, rimR, e * 0.90));
+          g = Math.round(mix(g, rimG, e * 0.90));
+          b = Math.round(mix(b, rimB, e * 0.90));
+        }
+
+        return [r, g, b];
+      }
+
+      // ============================================================
+      // 3. CANVAS & RESPONSIVE GRID SETUP
+      // ============================================================
+      const canvas = document.getElementById("scene");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      let width = 0;
+      let height = 0;
+      let dpr = 1;
+      let cellW = 10;
+      let cellH = 12;
+      let fontSize = 12;
+      let cols = 1;
+      let rows = 1;
+
+      function resizeCanvas() {
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        width = Math.max(window.innerWidth, 1);
+        height = Math.max(window.innerHeight, 1);
+
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+        canvas.style.width = width + "px";
+        canvas.style.height = height + "px";
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        const minDim = Math.min(width, height);
+        cellW = clamp(Math.round(minDim / 64), 8, 11);
+        cellH = Math.round(cellW * 1.18);
+        fontSize = clamp(Math.round(cellH * 0.96), 11, 13);
+
+        cols = Math.max(1, Math.ceil(width / cellW));
+        rows = Math.max(1, Math.ceil(height / cellH));
+      }
+
+      window.addEventListener("resize", resizeCanvas);
+      resizeCanvas();
+
+      // ============================================================
+      // 4. ANIMATION STATE
+      // ============================================================
+      let animTime = 0;
+      let lastTimestamp = 0;
+      let inDissolve = false;
+      let lastCells = [];
+      let particles = [];
+
+      // ============================================================
+      // 5. RENDER & DISSOLVE
+      // ============================================================
+      function spawnParticlesFromCells() {
+        particles = lastCells.map((cell) => {
+          const rgb = roseColorRGB(cell.shade, cell.edge);
+          return {
+            x: cell.col * cellW,
+            y: cell.row * cellH,
+            vx: 26 + Math.random() * 68 + cell.edge * 18,
+            vy: (Math.random() - 0.5) * 18,
+            phase: Math.random() * Math.PI * 2,
+            alpha: 1.0,
+            ch: cell.ch,
+            color: rgb,
+            glow: cell.edge > 0.1 || cell.shade > 0.78
+          };
+        });
+      }
+
+      function renderFlower(t) {
+        const bloom = easeOutCubic(clamp(t / BLOOM_END, 0, 1));
+        const breathe = t > BLOOM_END ? Math.sin((t - BLOOM_END) * 1.45) * 0.032 : 0;
+        const effectiveBloom = clamp(bloom + breathe, 0, 1.05);
+
+        const yaw = t * 0.42;
+        const pitch = -0.34 + 0.06 * Math.sin(t * 0.6);
+        const cyRot = Math.cos(yaw);
+        const syRot = Math.sin(yaw);
+        const cp = Math.cos(pitch);
+        const sp = Math.sin(pitch);
+
+        const centerX = width * 0.5;
+        const centerY = height * 0.43;
+        const scale = Math.min(width, height) * 0.44;
+        const fov = 2.6;
+
+        const totalCells = cols * rows;
+        const zbuf = new Float32Array(totalCells);
+        zbuf.fill(Infinity);
+        const shadeBuf = new Float32Array(totalCells);
+        const edgeBuf = new Float32Array(totalCells);
+        const activeIndices = [];
+
+        for (let layerIdx = 0; layerIdx < LAYERS.length; layerIdx++) {
+          const cfg = LAYERS[layerIdx];
+          for (let i = 0; i < cfg.count; i++) {
+            for (let iu = 0; iu < U_STEPS; iu++) {
+              const u = iu / (U_STEPS - 1);
+              for (let iv = 0; iv < V_STEPS; iv++) {
+                const v = (iv / (V_STEPS - 1)) * 2 - 1;
+
+                const sample = petalSample(layerIdx, i, u, v, effectiveBloom);
+                const p = sample.p;
+                const n = sample.n;
+
+                // Rotate yaw around Y
+                const rx = p.x * cyRot - p.z * syRot;
+                const rz = p.x * syRot + p.z * cyRot;
+                // Rotate pitch around X
+                const fy = p.y * cp - rz * sp;
+                const fz = p.y * sp + rz * cp;
+
+                const depth = fz + fov;
+                if (depth < 0.35) continue;
+
+                const persp = fov / depth;
+                const sx = centerX + rx * scale * persp;
+                const sy = centerY + fy * scale * persp;
+
+                const col = Math.floor(sx / cellW);
+                const row = Math.floor(sy / cellH);
+                if (col < 0 || col >= cols || row < 0 || row >= rows) continue;
+
+                const idx = row * cols + col;
+                if (depth < zbuf[idx]) {
+                  if (zbuf[idx] === Infinity) activeIndices.push(idx);
+                  zbuf[idx] = depth;
+
+                  // Rotate normal to view space
+                  const rnx = n.x * cyRot - n.z * syRot;
+                  const rnz = n.x * syRot + n.z * cyRot;
+                  const fny = n.y * cp - rnz * sp;
+                  const fnz = n.y * sp + rnz * cp;
+
+                  let s = computeShade({ x: rnx, y: fny, z: fnz });
+
+                  // Darken petal inner base (u < 0.42) for crevice separation
+                  if (u < 0.42) {
+                    const ao = mix(0.32, 1.0, Math.pow(clamp(u / 0.42, 0, 1), 0.78));
+                    s *= ao;
+                  }
+
+                  // Detect petal side edges (abs(v) > 0.80) and outer tips (u > 0.86)
+                  const absV = Math.abs(v);
+                  let edge = 0;
+                  if (absV > 0.80) {
+                    edge = Math.max(edge, (absV - 0.80) / 0.20);
+                  }
+                  if (u > 0.86) {
+                    edge = Math.max(edge, (u - 0.86) / 0.14);
+                  }
+                  edge *= clamp(u / 0.18, 0.25, 1.0);
+
+                  if (edge > 0) {
+                    s = Math.max(s, mix(0.76, 1.18, edge));
+                  }
+
+                  shadeBuf[idx] = s;
+                  edgeBuf[idx] = edge;
+                }
+              }
+            }
+          }
+        }
+
+        ctx.fillStyle = BG_COLOR;
+        ctx.fillRect(0, 0, width, height);
+        ctx.font = `600 ${fontSize}px 'JetBrains Mono', Consolas, monospace`;
+        ctx.textBaseline = "top";
+
+        const cellsOut = [];
+
+        for (let i = 0; i < activeIndices.length; i++) {
+          const idx = activeIndices[i];
+          const row = Math.floor(idx / cols);
+          const col = idx - row * cols;
+          const s = shadeBuf[idx];
+          const edge = edgeBuf[idx];
+          const ch = PHRASE[(col + row * 3) % PHRASE.length];
+
+          if (ch !== " ") {
+            const x = col * cellW;
+            const y = row * cellH;
+            const rgb = roseColorRGB(s, edge);
+
+            if (edge > 0.15) {
+              ctx.shadowColor = "rgba(255, 210, 236, 0.88)";
+              ctx.shadowBlur = 6 + edge * 4;
+            } else if (s > 0.80) {
+              ctx.shadowColor = "rgba(255, 120, 196, 0.65)";
+              ctx.shadowBlur = 6;
+            } else {
+              ctx.shadowBlur = 0;
+            }
+
+            ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+            ctx.fillText(ch, x, y);
+          }
+
+          cellsOut.push({ col, row, shade: s, edge, ch });
+        }
+
+        ctx.shadowBlur = 0;
+        lastCells = cellsOut;
+      }
+
+      function renderDissolve(t, dt) {
+        ctx.fillStyle = BG_COLOR;
+        ctx.fillRect(0, 0, width, height);
+        ctx.font = `600 ${fontSize}px 'JetBrains Mono', Consolas, monospace`;
+        ctx.textBaseline = "top";
+
+        for (let i = 0; i < particles.length; i++) {
+          const p = particles[i];
+          if (p.alpha <= 0.01 || p.ch === " ") continue;
+
+          p.vx += 52 * dt;
+          p.x += p.vx * dt;
+          p.y += Math.sin(t * 3.0 + p.phase) * 18 * dt;
+          p.alpha = Math.max(0, p.alpha - dt / 2.6);
+
+          if (p.glow) {
+            ctx.shadowColor = `rgba(${p.color[0]},${p.color[1]},${p.color[2]},${(p.alpha * 0.8).toFixed(3)})`;
+            ctx.shadowBlur = 6;
+          } else {
+            ctx.shadowBlur = 0;
+          }
+
+          ctx.fillStyle = `rgba(${p.color[0]},${p.color[1]},${p.color[2]},${p.alpha.toFixed(3)})`;
+          ctx.fillText(p.ch, p.x, p.y);
+        }
+
+        ctx.shadowBlur = 0;
+      }
+
+      function animate(timestamp) {
+        if (!lastTimestamp) lastTimestamp = timestamp;
+        const rawDt = (timestamp - lastTimestamp) / 1000;
+        lastTimestamp = timestamp;
+        const dt = Math.min(rawDt, 0.05);
+
+        animTime += dt;
+        if (animTime >= LOOP_DURATION) {
+          animTime = animTime % LOOP_DURATION;
+          inDissolve = false;
+          particles = [];
+        }
+
+        if (animTime < DISSOLVE_START) {
+          inDissolve = false;
+          renderFlower(animTime);
+        } else {
+          if (!inDissolve) {
+            inDissolve = true;
+            if (lastCells.length === 0) renderFlower(DISSOLVE_START - 0.01);
+            spawnParticlesFromCells();
+          }
+          renderDissolve(animTime, dt);
+        }
+
+        requestAnimationFrame(animate);
+      }
+
+      // Immediate first frame & loop start
+      renderFlower(0.0);
+      requestAnimationFrame(animate);
+    })();
+  </script>
+</body>
+</html>
